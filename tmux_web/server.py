@@ -361,6 +361,10 @@ def list_sessions():
     return [session for _, session in rows]
 
 
+def session_exists(name):
+    return name in (s[0] for s in list_sessions())
+
+
 def history_size(name):
     """Lines tmux itself keeps above the visible screen of a session's pane."""
     result = tmux("display-message", "-p", "-t", f"={name}:", "#{history_size}")
@@ -374,8 +378,8 @@ def with_history(name, screen_text):
     if not older or history_size(name) > len(older):
         return screen_text
     # tmux's own history is shorter here, so only the visible screen is taken from tmux.
-    visible = tmux("capture-pane", "-p", "-t", f"={name}:").stdout
-    lines = [line.rstrip() for line in visible.split("\n")]
+    visible = pane_text(name)
+    lines =[line.rstrip() for line in visible.split("\n")]
     return "\n".join(older[-SCROLLBACK_LINES:] + lines)
 
 
@@ -414,7 +418,7 @@ def foreground_commands():
         "-F",
         "#{pane_dead}|#{pane_tty}|#{pane_current_command}|#{session_name}",
     )
-    claude = claude_ttys()
+    claude = None
     commands = {}
     for line in result.stdout.split("\n"):
         if line:
@@ -425,8 +429,12 @@ def foreground_commands():
                 # which would otherwise look like a running job.
                 command = ""
             # A script that starts Claude shares its process group, so tmux reports the shell.
-            elif command in SHELLS and tty.removeprefix("/dev/") in claude:
-                command = "claude"
+            elif command in SHELLS:
+                if claude is None:
+                    # Only look up processes (ps) when a shell pane needs it.
+                    claude = claude_ttys()
+                if tty.removeprefix("/dev/") in claude:
+                    command = "claude"
             commands.setdefault(name, command)
     return commands
 
@@ -642,7 +650,7 @@ class Handler(BaseHTTPRequestHandler):
         if name == DASHBOARD_SESSION:
             self.send_error(403, "The dashboard session cannot be controlled")
             return
-        if name not in (s[0] for s in list_sessions()):
+        if not session_exists(name):
             self.send_error(404, "No such session")
             return
         target = f"={name}:"  # exactly this session; send-keys rejects "=name" without the colon
@@ -666,7 +674,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         form = parse_qs(body.decode("utf-8", "replace"))
         name = form.get("name", [""])[0]
-        if not NAME_RE.fullmatch(name) or name not in (s[0] for s in list_sessions()):
+        if not NAME_RE.fullmatch(name) or not session_exists(name):
             self.send_error(404, "No such session")
             return
         if name == DASHBOARD_SESSION:
@@ -719,7 +727,7 @@ class Handler(BaseHTTPRequestHandler):
         if not NAME_RE.fullmatch(name):
             self.send_error(400, "Invalid session name")
             return
-        if name not in (session[0] for session in list_sessions()):
+        if not session_exists(name):
             self.send_error(404, "No such session")
             return
         if name != DASHBOARD_SESSION:
@@ -751,7 +759,7 @@ class Handler(BaseHTTPRequestHandler):
     def show_stream(self):
         """Server-Sent Events: push the pane text whenever it changes (about twice a second)."""
         name = self.query.get("name", [""])[0]
-        if not NAME_RE.fullmatch(name) or name not in (s[0] for s in list_sessions()):
+        if not NAME_RE.fullmatch(name) or not session_exists(name):
             self.send_error(404, "No such session")
             return
         if name != DASHBOARD_SESSION:
