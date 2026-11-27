@@ -175,6 +175,22 @@ class ListSessionsOrderTest(unittest.TestCase):
             self.assertEqual(server.list_sessions(), [])
 
 
+class ForegroundCommandsTest(unittest.TestCase):
+    def test_no_ps_when_no_shell_pane(self):
+        with fake_tmux_output("0|/dev/pts/1|vim|work\n"), mock.patch.object(
+            server, "claude_ttys", mock.Mock(name="claude_ttys", return_value=set())
+        ) as claude_ttys:
+            self.assertEqual(server.foreground_commands(), {"work": "vim"})
+        claude_ttys.assert_not_called()
+
+    def test_shell_pane_running_claude_reports_claude(self):
+        with fake_tmux_output("0|/dev/pts/2|bash|sh\n"), mock.patch.object(
+            server, "claude_ttys", mock.Mock(return_value={"pts/2"})
+        ) as claude_ttys:
+            self.assertEqual(server.foreground_commands(), {"sh": "claude"})
+        claude_ttys.assert_called_once()
+
+
 class HistoryTextTest(unittest.TestCase):
     def test_captures_scrollback_for_the_session(self):
         with fake_tmux_output("") as fake:
