@@ -10,7 +10,7 @@ import secrets
 import subprocess
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 from tmux_web import history
 
@@ -299,6 +299,13 @@ pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fon
 .card-link { transition: background-color .2s ease; }
 /* Stretched link: the whole card opens the session; the Delete form sits above it (z-10). */
 .card-link::after { content: ""; position: absolute; inset: 0; border-radius: .75rem; }
+/* Logo glow: a soft orange light that breathes around the header image. Off for reduced-motion users (a static glow stays). */
+.logo-glow { filter: drop-shadow(0 0 5px rgba(249,115,22,.6)); animation: logo-glow 1.6s ease-in-out infinite; }
+@keyframes logo-glow {
+  0%, 100% { filter: drop-shadow(0 0 3px rgba(249,115,22,.55)); }
+  40% { filter: drop-shadow(0 0 7px rgba(251,146,60,.85)); }
+  65% { filter: drop-shadow(0 0 4px rgba(220,38,38,.6)); }
+}
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
@@ -508,6 +515,16 @@ def render_sidebar(sessions, current, token, busy=frozenset(), always=False):
     )
 
 
+# Inline SVG favicon: browsers request /favicon.ico without the key, which would 403.
+# A data URI needs no request at all.
+FAVICON_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+               '<rect x="4" y="4" width="56" height="56" rx="12" fill="#18181b" stroke="#34d399" stroke-width="4"/>'
+               '<path d="M18 22 L28 32 L18 42" fill="none" stroke="#34d399" stroke-width="5" '
+               'stroke-linecap="round" stroke-linejoin="round"/>'
+               '<path d="M32 44 H46" stroke="#34d399" stroke-width="5" stroke-linecap="round"/></svg>')
+FAVICON_HREF = "data:image/svg+xml," + quote(FAVICON_SVG)
+
+
 def page(title, body, css_url, nav="", live=False, sidebar="", title_html=None, wide=False):
     """Wrap trusted markup in the shared layout; only the title is escaped here.
 
@@ -518,6 +535,7 @@ def page(title, body, css_url, nav="", live=False, sidebar="", title_html=None, 
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         '<meta name="color-scheme" content="dark">'
         f"<title>{html.escape(title)}</title>"
+        f'<link rel="icon" href="{FAVICON_HREF}">'
         f'<link rel="stylesheet" href="{css_url}"></head>'
         '<body class="min-h-screen bg-zinc-950 text-zinc-100 antialiased">'
         '<header class="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-950/70 backdrop-blur">'
@@ -688,7 +706,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def logo(self):
         return (f'<img src="{self.link("/header.png")}" alt="tmux sessions" '
-                'style="height:40px;width:auto">')
+                'class="logo-glow" style="height:40px;width:auto">')
 
     def show_list(self):
         stream_url = "/list-stream?" + urlencode({"key": self.token})
