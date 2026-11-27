@@ -12,6 +12,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from tmux_web import history
+
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = "8088"
 DEFAULT_TOKEN_FILE = "~/.config/tmux-web/token"
@@ -78,17 +80,21 @@ src.addEventListener('end', function () { setStatus('session ended', 'text-zinc-
 # Home page client. The HTML is the server's own escaped card markup.
 LIST_JS = CONNECT_JS + """
 var list = document.getElementById('session-list');
-// Delegated, so it also covers cards inserted later.
-list.addEventListener('submit', function (e) {
-  var message = e.target.dataset.confirm;
-  if (message && !confirm(message)) { e.preventDefault(); }
-});
 src.onmessage = function (e) {
   // Compare as parsed by the browser, so an unchanged list (first event, reconnect) is left alone.
   var next = document.createElement('div');
   next.innerHTML = JSON.parse(e.data);
   if (next.innerHTML !== list.innerHTML) { list.innerHTML = next.innerHTML; }
 };
+"""
+# Delete confirmation for the cards in the side menu, on every page.
+CONFIRM_JS = """
+var sessionList = document.getElementById('session-list');
+// Delegated, so it also covers cards the live list inserts later.
+sessionList.addEventListener('submit', function (e) {
+  var message = e.target.dataset.confirm;
+  if (message && !confirm(message)) { e.preventDefault(); }
+});
 """
 
 
@@ -121,14 +127,16 @@ SEND_JS = """
 var input = document.getElementById('text');
 var sendError = document.getElementById('send-error');
 var queue = Promise.resolve();
-function send(fields, failed) {
+function post(fields) {
+  return fetch(sendUrl, { method: 'POST', body: new URLSearchParams(fields) }).then(function (r) {
+    if (!r.ok) { throw new Error('HTTP ' + r.status); }
+    sendError.textContent = '';
+  });
+}
+function send(fields) {
   queue = queue.then(function () {
-    return fetch(sendUrl, { method: 'POST', body: new URLSearchParams(fields) }).then(function (r) {
-      if (!r.ok) { throw new Error('HTTP ' + r.status); }
-      sendError.textContent = '';
-    })['catch'](function (e) {
-      sendError.textContent = 'Not sent: ' + e.message;
-      if (failed) { failed(); }
+    return post(fields)['catch'](function (err) {
+      sendError.textContent = 'Not sent: ' + err.message;
     });
   });
 }
@@ -137,7 +145,19 @@ document.getElementById('send-form').addEventListener('submit', function (e) {
   var text = input.value;
   if (!text) { return; }
   input.value = '';
-  send({ text: text }, function () { if (!input.value) { input.value = text; } });
+  var typed = false;
+  // Text first, then Enter after a short pause, so the TUI reads Enter as a key press, not part of a paste.
+  queue = queue.then(function () {
+    return post({ text: text }).then(function () {
+      typed = true;
+      return new Promise(function (done) { setTimeout(done, 300); });
+    }).then(function () {
+      return post({ key: 'Enter' });
+    });
+  })['catch'](function (err) {
+    sendError.textContent = 'Not sent: ' + err.message;
+    if (!typed && !input.value) { input.value = text; }
+  });
 });
 document.getElementById('keys').addEventListener('click', function (e) {
   var button = e.target.closest('button[data-key]');
@@ -161,15 +181,16 @@ button { cursor: pointer; }
 input::placeholder { color: #9ca3af; }
 pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 1em; }
 
+.relative { position: relative; }
 .sticky { position: sticky; }
 .top-0 { top: 0; }
 .z-10 { z-index: 10; }
 .mx-auto { margin-left: auto; margin-right: auto; }
 .mt-2 { margin-top: .5rem; }
 .mt-3 { margin-top: .75rem; }
+.block { display: block; }
+.hidden { display: none; }
 .flex { display: flex; }
-.grid { display: grid; }
-.grid-cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
 .flex-col { flex-direction: column; }
 .flex-wrap { flex-wrap: wrap; }
 .flex-1 { flex: 1 1 0%; }
@@ -177,27 +198,32 @@ pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fon
 .items-start { align-items: flex-start; }
 .items-center { align-items: center; }
 .justify-between { justify-content: space-between; }
+.gap-1 { gap: .25rem; }
 .gap-1\.5 { gap: .375rem; }
 .gap-2 { gap: .5rem; }
 .gap-3 { gap: .75rem; }
-.gap-4 { gap: 1rem; }
 .h-2 { height: .5rem; }
 .w-2 { width: .5rem; }
+.w-full { width: 100%; }
 .min-h-screen { min-height: 100vh; }
 .min-w-0 { min-width: 0; }
 .max-w-6xl { max-width: 72rem; }
 .max-h-\[calc\(100vh-20rem\)\] { max-height: calc(100vh - 20rem); }
 .overflow-auto { overflow: auto; }
+.overflow-y-auto { overflow-y: auto; }
 .overflow-hidden { overflow: hidden; }
 .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .break-all { word-break: break-all; }
+.card-link::after { content: ""; position: absolute; inset: 0; border-radius: .75rem; }
 
 .rounded-full { border-radius: 9999px; }
 .rounded-lg { border-radius: .5rem; }
 .rounded-xl { border-radius: .75rem; }
 .border { border-width: 1px; }
 .border-b { border-bottom-width: 1px; }
+.border-r { border-right-width: 1px; }
 .border-zinc-800 { border-color: #27272a; }
+.border-emerald-500 { border-color: #10b981; }
 
 .bg-zinc-950 { background-color: #09090b; }
 .bg-zinc-950\/70 { background-color: rgb(9 9 11 / .7); }
@@ -211,6 +237,7 @@ pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fon
 .bg-emerald-500 { background-color: #10b981; }
 .bg-emerald-500\/10 { background-color: rgb(16 185 129 / .1); }
 
+.p-3 { padding: .75rem; }
 .p-4 { padding: 1rem; }
 .p-8 { padding: 2rem; }
 .px-2 { padding-left: .5rem; padding-right: .5rem; }
@@ -221,6 +248,7 @@ pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fon
 .py-1\.5 { padding-top: .375rem; padding-bottom: .375rem; }
 .py-2 { padding-top: .5rem; padding-bottom: .5rem; }
 .py-3 { padding-top: .75rem; padding-bottom: .75rem; }
+.pb-2 { padding-bottom: .5rem; }
 
 .text-center { text-align: center; }
 .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
@@ -245,6 +273,7 @@ pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fon
 @keyframes pulse { 50% { opacity: .5; } }
 
 .hover\:bg-emerald-400:hover { background-color: #34d399; }
+.hover\:bg-zinc-800:hover { background-color: #27272a; }
 .hover\:border-emerald-500:hover { border-color: #10b981; }
 .hover\:border-red-500:hover { border-color: #ef4444; }
 .hover\:text-emerald-400:hover { color: #34d399; }
@@ -257,8 +286,7 @@ pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fon
 .focus-visible\:outline-emerald-400:focus-visible { outline-color: #34d399; }
 .focus-visible\:outline-red-400:focus-visible { outline-color: #f87171; }
 
-@media (min-width: 768px) { .md\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (min-width: 1024px) { .lg\:grid-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (min-width: 768px) { .md\:block { display: block; } .md\:w-96 { width: 24rem; } }
 """
 
 
@@ -309,6 +337,24 @@ def list_sessions():
     # Sort on the raw creation time (epoch seconds), not on the formatted date text.
     rows.sort(key=lambda row: row[0], reverse=True)
     return [session for _, session in rows]
+
+
+def history_size(name):
+    """Lines tmux itself keeps above the visible screen of a session's pane."""
+    result = tmux("display-message", "-p", "-t", f"={name}:", "#{history_size}")
+    text = result.stdout.strip()
+    return int(text) if result.returncode == 0 and text.isdigit() else 0
+
+
+def with_history(name, screen_text):
+    """Show the saved output above the visible screen, unless tmux itself holds more lines."""
+    older = history.update(name, tmux)  # also keeps the saved output in step with the pane
+    if not older or history_size(name) > len(older):
+        return screen_text
+    # tmux's own history is shorter here, so only the visible screen is taken from tmux.
+    visible = tmux("capture-pane", "-p", "-t", f"={name}:").stdout
+    lines = [line.rstrip() for line in visible.split("\n")]
+    return "\n".join(older[-SCROLLBACK_LINES:] + lines)
 
 
 def history_text(name):
@@ -379,7 +425,75 @@ def is_busy(command, pane_text):
     return "esc to interrupt" in "\n".join(lines[-15:])
 
 
-def page(title, body, css_url, nav="", live=False):
+def make_link(token, path, **params):
+    params["key"] = token
+    return html.escape(f"{path}?{urlencode(params)}")
+
+
+def delete_control(token, name, busy):
+    if name == DASHBOARD_SESSION:
+        return '<span class="text-sm text-zinc-500">dashboard</span>'
+    message = f"Delete session {name}?"
+    if busy:
+        message += " The work in progress will stop."
+    # The message is read from a data attribute, so a name is never parsed as JavaScript.
+    return (
+        f'<form method="post" action="{make_link(token, "/kill")}" data-confirm="{html.escape(message)}" class="relative z-10">'
+        f'<input type="hidden" name="name" value="{html.escape(name)}">'
+        f'<button type="submit" aria-label="Delete {html.escape(name)}" '
+        'class="rounded-lg border border-zinc-800 px-4 py-1.5 text-sm text-zinc-300 '
+        'hover:border-red-500 hover:text-red-400 focus-visible:outline focus-visible:outline-2 '
+        'focus-visible:outline-offset-2 focus-visible:outline-red-400">Delete</button></form>'
+    )
+
+
+def session_card(token, name, windows, created, busy, current=False):
+    border = "border-emerald-500" if current else "border-zinc-800"
+    mark = ' aria-current="page"' if current else ""
+    return (
+        f'<li class="relative flex min-w-0 flex-col gap-3 rounded-xl border {border} bg-zinc-900 p-4 hover:border-emerald-500">'
+        '<div class="flex items-start justify-between gap-2">'
+        f'<h2 class="min-w-0 break-all font-mono font-semibold">{html.escape(name)}</h2>'
+        '<div class="flex shrink-0 items-center gap-2">'
+        f"{RUNNING_TAG if busy else IDLE_TAG}"
+        '<span class="shrink-0 rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs text-emerald-400">'
+        f'{html.escape(windows)} {"window" if windows == "1" else "windows"}</span></div></div>'
+        f'<p class="text-sm text-zinc-400">Created {html.escape(created)}</p>'
+        '<div class="flex items-center justify-between gap-2">'
+        f'<a href="{make_link(token, "/session", name=name)}" aria-label="Open {html.escape(name)}"{mark} '
+        'class="card-link rounded-lg bg-emerald-500 px-4 py-1.5 text-sm font-medium text-zinc-950 '
+        'hover:bg-emerald-400 focus-visible:outline focus-visible:outline-2 '
+        'focus-visible:outline-offset-2 focus-visible:outline-emerald-400">Open</a>'
+        f"{delete_control(token, name, busy)}</div></li>"
+    )
+
+
+def render_session_cards(sessions, current, token, busy):
+    """Cards stacked one per row. Names that /session would refuse are left out."""
+    cards = "".join(
+        session_card(token, name, windows, created, name in busy, name == current)
+        for name, windows, created in sessions
+        if NAME_RE.fullmatch(name)
+    )
+    if not cards:
+        return (
+            '<div class="rounded-xl border border-zinc-800 bg-zinc-900 p-4 text-center text-sm '
+            'text-zinc-400">No tmux sessions.</div>'
+        )
+    return f'<ul class="flex flex-col gap-3">{cards}</ul>'
+
+
+def render_sidebar(sessions, current, token, busy=frozenset(), always=False):
+    """Side menu holding the session cards. always=True keeps it visible below 768px."""
+    show = "block" if always else "hidden md:block"
+    return (
+        f'<nav aria-label="Sessions" class="{show} w-full shrink-0 overflow-y-auto border-r border-zinc-800 '
+        'p-3 md:w-96"><h2 class="px-2 pb-2 text-xs font-semibold text-zinc-500">Sessions</h2>'
+        f'<div id="session-list">{render_session_cards(sessions, current, token, busy)}</div></nav>'
+    )
+
+
+def page(title, body, css_url, nav="", live=False, sidebar=""):
     """Wrap trusted markup in the shared layout; only the title is escaped here.
 
     css_url must already be HTML-escaped.
@@ -397,7 +511,10 @@ def page(title, body, css_url, nav="", live=False):
         f"{html.escape(title)}</h1>"
         # The status pill exists only on pages that open a stream.
         + (STATUS_PILL if live else "")
-        + f'</div></header><main class="mx-auto max-w-6xl p-4">{body}</main></body></html>'
+        + f'</div></header><div class="flex">{sidebar}<main class="min-w-0 flex-1 p-4">'
+        f'<div class="max-w-6xl">{body}</div></main></div>'
+        + (f"<script>{CONFIRM_JS}</script>" if sidebar else "")
+        + "</body></html>"
     )
 
 
@@ -530,66 +647,33 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def link(self, path, **params):
-        params["key"] = self.token
-        return html.escape(f"{path}?{urlencode(params)}")
+        return make_link(self.token, path, **params)
 
-    def delete_control(self, name, busy):
-        if name == DASHBOARD_SESSION:
-            return '<span class="text-sm text-zinc-500">dashboard</span>'
-        message = f"Delete session {name}?"
-        if busy:
-            message += " The work in progress will stop."
-        # The message is read from a data attribute, so a name is never parsed as JavaScript.
-        return (
-            f'<form method="post" action="{self.link("/kill")}" data-confirm="{html.escape(message)}">'
-            f'<input type="hidden" name="name" value="{html.escape(name)}">'
-            f'<button type="submit" aria-label="Delete {html.escape(name)}" '
-            'class="rounded-lg border border-zinc-800 px-4 py-1.5 text-sm text-zinc-300 '
-            'hover:border-red-500 hover:text-red-400 focus-visible:outline focus-visible:outline-2 '
-            'focus-visible:outline-offset-2 focus-visible:outline-red-400">Delete</button></form>'
-        )
-
-    def session_card(self, name, windows, created, busy):
-        return (
-            '<li class="flex min-w-0 flex-col gap-3 rounded-xl border border-zinc-800 bg-zinc-900 p-4">'
-            '<div class="flex items-start justify-between gap-2">'
-            f'<h2 class="min-w-0 break-all font-mono font-semibold">{html.escape(name)}</h2>'
-            '<div class="flex shrink-0 items-center gap-2">'
-            f"{RUNNING_TAG if busy else IDLE_TAG}"
-            '<span class="shrink-0 rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs text-emerald-400">'
-            f'{html.escape(windows)} {"window" if windows == "1" else "windows"}</span></div></div>'
-            f'<p class="text-sm text-zinc-400">Created {html.escape(created)}</p>'
-            '<div class="flex items-center justify-between gap-2">'
-            f'<a href="{self.link("/session", name=name)}" aria-label="Open {html.escape(name)}" '
-            'class="rounded-lg bg-emerald-500 px-4 py-1.5 text-sm font-medium text-zinc-950 '
-            'hover:bg-emerald-400 focus-visible:outline focus-visible:outline-2 '
-            'focus-visible:outline-offset-2 focus-visible:outline-emerald-400">Open</a>'
-            f"{self.delete_control(name, busy)}</div></li>"
-        )
-
-    def render_cards(self):
-        """The session list markup, used by both / and /list-stream."""
+    def busy_names(self, sessions):
         commands = foreground_commands()
-        cards = ""
-        for name, windows, created in list_sessions():
+        busy = set()
+        for name, _windows, _created in sessions:
             command = commands.get(name, "")
             # Only Claude needs its screen read.
             screen = pane_text(name) if CLAUDE_RE.fullmatch(command) else ""
-            cards += self.session_card(name, windows, created, is_busy(command, screen))
-        if cards:
-            return f'<ul class="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">{cards}</ul>'
-        return (
-            '<div class="rounded-xl border border-zinc-800 bg-zinc-900 p-8 text-center text-zinc-400">'
-            "No tmux sessions.</div>"
-        )
+            if is_busy(command, screen):
+                busy.add(name)
+        return busy
+
+    def render_cards(self, current=None):
+        """The card list markup, used by the side menu and /list-stream."""
+        sessions = list_sessions()
+        return render_session_cards(sessions, current, self.token, self.busy_names(sessions))
+
+    def sidebar(self, current=None, always=False):
+        sessions = list_sessions()
+        return render_sidebar(sessions, current, self.token, self.busy_names(sessions), always)
 
     def show_list(self):
         stream_url = "/list-stream?" + urlencode({"key": self.token})
-        body = (
-            f'<div id="session-list">{self.render_cards()}</div>'
-            f"<script>var streamUrl = {json.dumps(stream_url)};{LIST_JS}</script>"
-        )
-        self.send_content(page("tmux sessions", body, self.link("/style.css"), live=True))
+        body = f"<script>var streamUrl = {json.dumps(stream_url)};{LIST_JS}</script>"
+        self.send_content(page("tmux sessions", body, self.link("/style.css"), live=True,
+                               sidebar=self.sidebar(None, always=True)))
 
     def show_session(self):
         name = self.query.get("name", [""])[0]
@@ -599,6 +683,8 @@ class Handler(BaseHTTPRequestHandler):
         if name not in (session[0] for session in list_sessions()):
             self.send_error(404, "No such session")
             return
+        if name != DASHBOARD_SESSION:
+            history.watch(name, tmux)
         # The page opens a live stream; text is set with textContent, so it is never parsed as HTML.
         stream_url = "/stream?" + urlencode({"name": name, "key": self.token})
         controls, script = "", f"var streamUrl = {json.dumps(stream_url)};{STREAM_JS}"
@@ -616,7 +702,8 @@ class Handler(BaseHTTPRequestHandler):
             'class="max-h-[calc(100vh-20rem)] overflow-auto p-4 font-mono text-sm"></pre></div>'
             f"{controls}<script>{script}</script>"
         )
-        self.send_content(page(name, body, self.link("/style.css"), nav=back, live=True))
+        self.send_content(page(name, body, self.link("/style.css"), nav=back, live=True,
+                               sidebar=self.sidebar(name)))
 
     def show_stream(self):
         """Server-Sent Events: push the pane text whenever it changes (about twice a second)."""
@@ -624,6 +711,8 @@ class Handler(BaseHTTPRequestHandler):
         if not NAME_RE.fullmatch(name) or name not in (s[0] for s in list_sessions()):
             self.send_error(404, "No such session")
             return
+        if name != DASHBOARD_SESSION:
+            history.watch(name, tmux)
         self.send_stream_headers()
         last = None
         idle = 0
@@ -635,7 +724,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(b"event: end\ndata: gone\n\n")
                     self.wfile.flush()
                     return
-                text = ANSI_RE.sub("", result.stdout)
+                text = with_history(name, ANSI_RE.sub("", result.stdout))
                 if text != last:
                     self.wfile.write(f"data: {json.dumps(text)}\n\n".encode("utf-8"))
                     last = text
