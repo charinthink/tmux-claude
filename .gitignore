@@ -1,0 +1,7 @@
+token
+token.txt
+__pycache__/
+*.log
+build/
+.venv/
+*.egg-info/
