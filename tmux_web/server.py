@@ -168,6 +168,8 @@ document.getElementById('keys').addEventListener('click', function (e) {
 
 # Served at /style.css. Only the utility classes the pages and scripts use, with the
 # same names and values as Tailwind v3, after a small reset.
+HEADER_PNG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "header.png")
+
 STYLE_CSS = r"""
 *, ::before, ::after { box-sizing: border-box; border: 0 solid #e5e7eb; }
 html { line-height: 1.5; -webkit-text-size-adjust: 100%;
@@ -188,6 +190,7 @@ pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fon
 .mx-auto { margin-left: auto; margin-right: auto; }
 .mt-2 { margin-top: .5rem; }
 .mt-3 { margin-top: .75rem; }
+.mb-3 { margin-bottom: .75rem; }
 .block { display: block; }
 .hidden { display: none; }
 .flex { display: flex; }
@@ -208,7 +211,8 @@ pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fon
 .min-h-screen { min-height: 100vh; }
 .min-w-0 { min-width: 0; }
 .max-w-6xl { max-width: 72rem; }
-.max-h-\[calc\(100vh-20rem\)\] { max-height: calc(100vh - 20rem); }
+.log-box { height: calc(100vh - 10rem); height: calc(100dvh - 10rem); min-height: 12rem; }
+.log-box-controls { height: calc(100vh - 18rem); height: calc(100dvh - 18rem); }
 .overflow-auto { overflow: auto; }
 .overflow-y-auto { overflow-y: auto; }
 .overflow-hidden { overflow: hidden; }
@@ -287,6 +291,17 @@ pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fon
 .focus-visible\:outline-red-400:focus-visible { outline-color: #f87171; }
 
 @media (min-width: 768px) { .md\:block { display: block; } .md\:w-96 { width: 24rem; } }
+
+/* Motion: soft hover and press feedback. Off for reduced-motion users. */
+#session-list > ul > li { transition: transform .2s ease, border-color .2s ease, background-color .2s ease; }
+#session-list > ul > li:hover { transform: translateY(-2px); }
+/* No transform on .card-link: it would shrink its card-wide ::after click area while pressed. */
+.card-link { transition: background-color .2s ease; }
+/* Stretched link: the whole card opens the session; the Delete form sits above it (z-10). */
+.card-link::after { content: ""; position: absolute; inset: 0; border-radius: .75rem; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
 """
 
 
@@ -493,7 +508,7 @@ def render_sidebar(sessions, current, token, busy=frozenset(), always=False):
     )
 
 
-def page(title, body, css_url, nav="", live=False, sidebar=""):
+def page(title, body, css_url, nav="", live=False, sidebar="", title_html=None, wide=False):
     """Wrap trusted markup in the shared layout; only the title is escaped here.
 
     css_url must already be HTML-escaped.
@@ -508,11 +523,11 @@ def page(title, body, css_url, nav="", live=False, sidebar=""):
         '<header class="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-950/70 backdrop-blur">'
         f'<div class="mx-auto flex max-w-6xl items-center gap-3 px-4 py-3">{nav}'
         '<h1 class="min-w-0 flex-1 truncate font-mono text-lg font-semibold text-emerald-400">'
-        f"{html.escape(title)}</h1>"
+        f"{title_html if title_html is not None else html.escape(title)}</h1>"
         # The status pill exists only on pages that open a stream.
         + (STATUS_PILL if live else "")
         + f'</div></header><div class="flex">{sidebar}<main class="min-w-0 flex-1 p-4">'
-        f'<div class="max-w-6xl">{body}</div></main></div>'
+        f'<div class="{"" if wide else "max-w-6xl"}">{body}</div></main></div>'
         + (f"<script>{CONFIRM_JS}</script>" if sidebar else "")
         + "</body></html>"
     )
@@ -553,6 +568,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.show_session()
             elif self.route == "/style.css":
                 self.send_content(STYLE_CSS, "text/css")
+            elif self.route == "/header.png":
+                self.send_file(HEADER_PNG, "image/png")
             elif self.route == "/stream":
                 self.show_stream()
             elif self.route == "/list-stream":
@@ -669,11 +686,15 @@ class Handler(BaseHTTPRequestHandler):
         sessions = list_sessions()
         return render_sidebar(sessions, current, self.token, self.busy_names(sessions), always)
 
+    def logo(self):
+        return (f'<img src="{self.link("/header.png")}" alt="tmux sessions" '
+                'style="height:40px;width:auto">')
+
     def show_list(self):
         stream_url = "/list-stream?" + urlencode({"key": self.token})
         body = f"<script>var streamUrl = {json.dumps(stream_url)};{LIST_JS}</script>"
         self.send_content(page("tmux sessions", body, self.link("/style.css"), live=True,
-                               sidebar=self.sidebar(None, always=True)))
+                               sidebar=self.sidebar(None, always=True), title_html=self.logo()))
 
     def show_session(self):
         name = self.query.get("name", [""])[0]
@@ -697,13 +718,17 @@ class Handler(BaseHTTPRequestHandler):
             'text-sm text-zinc-300 hover:border-emerald-500 hover:text-emerald-400">Back</a>'
         )
         body = (
+            f'<div class="mb-3 flex items-center gap-3">{back}'
+            '<h2 class="min-w-0 truncate font-mono text-lg font-semibold text-emerald-400">'
+            f'{html.escape(name)}</h2></div>'
             '<div class="overflow-hidden rounded-xl border border-zinc-800 bg-black/60">'
             '<pre id="out" tabindex="0" aria-label="Pane output" '
-            'class="max-h-[calc(100vh-20rem)] overflow-auto p-4 font-mono text-sm"></pre></div>'
+            f'class="{"log-box" if name == DASHBOARD_SESSION else "log-box log-box-controls"} '
+            'overflow-auto p-4 font-mono text-sm"></pre></div>'
             f"{controls}<script>{script}</script>"
         )
-        self.send_content(page(name, body, self.link("/style.css"), nav=back, live=True,
-                               sidebar=self.sidebar(name)))
+        self.send_content(page(name, body, self.link("/style.css"), live=True,
+                               sidebar=self.sidebar(name), title_html=self.logo(), wide=True))
 
     def show_stream(self):
         """Server-Sent Events: push the pane text whenever it changes (about twice a second)."""
@@ -724,7 +749,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(b"event: end\ndata: gone\n\n")
                     self.wfile.flush()
                     return
-                text = with_history(name, ANSI_RE.sub("", result.stdout))
+                # Drop the blank rows below the last line, or the view opens on empty space.
+                text = with_history(name, ANSI_RE.sub("", result.stdout)).rstrip()
                 if text != last:
                     self.wfile.write(f"data: {json.dumps(text)}\n\n".encode("utf-8"))
                     last = text
@@ -769,6 +795,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
+
+    def send_file(self, path, content_type):
+        with open(path, "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
 
     def send_content(self, text, content_type="text/html"):
         data = text.encode("utf-8")
