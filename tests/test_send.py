@@ -39,10 +39,12 @@ class SendTest(TmuxServerCase):
 
     def screen(self):
         time.sleep(0.3)
-        return subprocess.run(
+        output = subprocess.run(
             ["tmux", "capture-pane", "-p", "-J", "-t", f"={SESSION}:"],
             capture_output=True, text=True, check=True,
         ).stdout
+        # tmux pads every line to the pane width; the padding is not part of the text.
+        return "\n".join(line.rstrip() for line in output.split("\n"))
 
     def test_text_is_literal_and_enter_submits(self):
         text = "-n Enter $(id) `x` 'q' \"d\" ก;"
@@ -106,7 +108,7 @@ class SendTest(TmuxServerCase):
     def test_session_page_controls(self):
         status, body = self.request("GET", "/session", name=SESSION)
         self.assertEqual(status, 200)
-        for part in ('id="send-form"', 'maxlength="1000"', "fetch(sendUrl", "new EventSource(streamUrl)"):
+        for part in ('id="send-form"', 'maxlength="1000"', "fetch(sendUrl", "post({ key: 'Enter' })", "new EventSource(streamUrl)"):
             self.assertIn(part, body)
         for key in server.KEYS:
             self.assertIn(f'data-key="{key}"', body)

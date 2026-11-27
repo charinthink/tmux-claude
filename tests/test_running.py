@@ -46,7 +46,7 @@ class TmuxServerCase(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp)
         # A private tmux socket: the user's own sessions are never listed or touched.
-        env = mock.patch.dict(os.environ, TMUX_TMPDIR=self.tmp)
+        env = mock.patch.dict(os.environ, TMUX_TMPDIR=self.tmp, TMUX_WEB_HISTORY_DIR=os.path.join(self.tmp, "history"))
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("TMUX", None)
