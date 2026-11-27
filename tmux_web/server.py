@@ -1,0 +1,727 @@
+"""Web view of the local tmux sessions; can type into one or delete it. Standard library only."""
+
+import argparse
+import hmac
+import html
+import json
+import os
+import re
+import secrets
+import subprocess
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = "8088"
+DEFAULT_TOKEN_FILE = "~/.config/tmux-web/token"
+
+NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+DASHBOARD_SESSION = "kephom_web_server"  # runs this server; never killed from the page
+# The only key names /send passes to tmux, with their button labels.
+KEYS = {
+    "Enter": "Enter", "Escape": "Esc", "Tab": "Tab", "BSpace": "Backspace",
+    "Up": "↑", "Down": "↓", "Left": "←", "Right": "→",
+    "C-c": "Ctrl-C", "y": "y", "n": "n",
+}
+MAX_TEXT = 1000  # characters
+# 1000 characters take at most 12000 bytes when percent-encoded.
+MAX_SEND_BODY = 16384
+# Lines of scrollback sent to the live view. tmux keeps none for alternate-screen apps.
+SCROLLBACK_LINES = 2000
+SHELLS = {"zsh", "bash", "sh", "fish", "dash"}
+# Claude Code shows up as "claude" or as its version number.
+CLAUDE_RE = re.compile(r"claude|\d+\.\d+\.\d+")
+# CSI sequences, OSC sequences, then any other two/three byte escape.
+ANSI_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])"
+)
+
+
+RUNNING_TAG = (
+    '<span class="flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs text-emerald-400">'
+    '<span aria-hidden="true" class="h-2 w-2 rounded-full bg-emerald-400 animate-pulse"></span>Running</span>'
+)
+IDLE_TAG = '<span class="rounded-full bg-zinc-800 px-2 py-0.5 text-xs text-zinc-400">Idle</span>'
+STATUS_PILL = (
+    '<span role="status" class="flex shrink-0 items-center gap-2 rounded-full border '
+    'border-zinc-800 bg-zinc-900 px-3 py-1 text-xs font-medium">'
+    '<span id="dot" aria-hidden="true" class="h-2 w-2 rounded-full bg-gray-400"></span>'
+    '<span id="status" class="text-gray-400">connecting</span></span>'
+)
+# Status pill and EventSource setup shared by both live pages. Expects streamUrl to be defined.
+CONNECT_JS = """
+var st = document.getElementById('status');
+var dot = document.getElementById('dot');
+function setStatus(label, text, color) {
+  st.textContent = label;
+  st.className = text;
+  dot.className = 'h-2 w-2 rounded-full ' + color;
+}
+var src = new EventSource(streamUrl);
+src.onopen = function () { setStatus('live', 'text-emerald-400', 'bg-emerald-400 animate-pulse'); };
+src.onerror = function () {
+  if (src.readyState === 2) { setStatus('stopped', 'text-zinc-500', 'bg-zinc-600'); }
+  else { setStatus('reconnecting', 'text-amber-400', 'bg-amber-400'); }
+};
+"""
+# Live view client; pane text is only set with textContent.
+STREAM_JS = CONNECT_JS + """
+var out = document.getElementById('out');
+src.onmessage = function (e) {
+  var nearBottom = out.scrollHeight - out.scrollTop - out.clientHeight < 40;
+  out.textContent = JSON.parse(e.data);
+  if (nearBottom) { out.scrollTop = out.scrollHeight; }
+};
+src.addEventListener('end', function () { setStatus('session ended', 'text-zinc-500', 'bg-zinc-600'); src.close(); });
+"""
+# Home page client. The HTML is the server's own escaped card markup.
+LIST_JS = CONNECT_JS + """
+var list = document.getElementById('session-list');
+// Delegated, so it also covers cards inserted later.
+list.addEventListener('submit', function (e) {
+  var message = e.target.dataset.confirm;
+  if (message && !confirm(message)) { e.preventDefault(); }
+});
+src.onmessage = function (e) {
+  // Compare as parsed by the browser, so an unchanged list (first event, reconnect) is left alone.
+  var next = document.createElement('div');
+  next.innerHTML = JSON.parse(e.data);
+  if (next.innerHTML !== list.innerHTML) { list.innerHTML = next.innerHTML; }
+};
+"""
+
+
+# Session page controls. Static markup; key names come only from KEYS.
+CONTROL_CLASS = (
+    "rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-zinc-300 "
+    "hover:border-emerald-500 hover:text-emerald-400 focus-visible:outline focus-visible:outline-2 "
+    "focus-visible:outline-offset-2 focus-visible:outline-emerald-400"
+)
+ARROW_NAMES = {"Up", "Down", "Left", "Right"}
+CONTROLS = (
+    '<form id="send-form" class="mt-3 flex gap-2">'
+    '<input id="text" type="text" maxlength="1000" aria-label="Text to send" placeholder="Type text" '
+    'autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" '
+    'class="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 font-mono text-base '
+    'text-zinc-100 focus:border-emerald-500 focus:outline-none">'
+    '<button type="submit" class="shrink-0 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-medium '
+    'text-zinc-950 hover:bg-emerald-400">Send</button></form>'
+    '<div id="keys" role="group" aria-label="Keys" class="mt-2 flex flex-wrap gap-2">'
+    + "".join(
+        f'<button type="button" data-key="{key}" class="{CONTROL_CLASS}"'
+        + (f' aria-label="{key} arrow"' if key in ARROW_NAMES else "")
+        + f">{label}</button>"
+        for key, label in KEYS.items()
+    )
+    + '</div><p id="send-error" role="alert" class="mt-2 text-sm text-red-400"></p>'
+)
+# Expects sendUrl. Requests are chained so they reach tmux in the order they were made.
+SEND_JS = """
+var input = document.getElementById('text');
+var sendError = document.getElementById('send-error');
+var queue = Promise.resolve();
+function send(fields, failed) {
+  queue = queue.then(function () {
+    return fetch(sendUrl, { method: 'POST', body: new URLSearchParams(fields) }).then(function (r) {
+      if (!r.ok) { throw new Error('HTTP ' + r.status); }
+      sendError.textContent = '';
+    })['catch'](function (e) {
+      sendError.textContent = 'Not sent: ' + e.message;
+      if (failed) { failed(); }
+    });
+  });
+}
+document.getElementById('send-form').addEventListener('submit', function (e) {
+  e.preventDefault();
+  var text = input.value;
+  if (!text) { return; }
+  input.value = '';
+  send({ text: text }, function () { if (!input.value) { input.value = text; } });
+});
+document.getElementById('keys').addEventListener('click', function (e) {
+  var button = e.target.closest('button[data-key]');
+  if (button) { send({ key: button.dataset.key }); }
+});
+"""
+
+
+# Served at /style.css. Only the utility classes the pages and scripts use, with the
+# same names and values as Tailwind v3, after a small reset.
+STYLE_CSS = r"""
+*, ::before, ::after { box-sizing: border-box; border: 0 solid #e5e7eb; }
+html { line-height: 1.5; -webkit-text-size-adjust: 100%;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+body, h1, h2, p, pre, ul { margin: 0; }
+h1, h2 { font-size: inherit; font-weight: inherit; }
+ul { list-style: none; padding: 0; }
+a { color: inherit; text-decoration: inherit; }
+button, input { font: inherit; color: inherit; margin: 0; padding: 0; background: transparent; }
+button { cursor: pointer; }
+input::placeholder { color: #9ca3af; }
+pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 1em; }
+
+.sticky { position: sticky; }
+.top-0 { top: 0; }
+.z-10 { z-index: 10; }
+.mx-auto { margin-left: auto; margin-right: auto; }
+.mt-2 { margin-top: .5rem; }
+.mt-3 { margin-top: .75rem; }
+.flex { display: flex; }
+.grid { display: grid; }
+.grid-cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+.flex-col { flex-direction: column; }
+.flex-wrap { flex-wrap: wrap; }
+.flex-1 { flex: 1 1 0%; }
+.shrink-0 { flex-shrink: 0; }
+.items-start { align-items: flex-start; }
+.items-center { align-items: center; }
+.justify-between { justify-content: space-between; }
+.gap-1\.5 { gap: .375rem; }
+.gap-2 { gap: .5rem; }
+.gap-3 { gap: .75rem; }
+.gap-4 { gap: 1rem; }
+.h-2 { height: .5rem; }
+.w-2 { width: .5rem; }
+.min-h-screen { min-height: 100vh; }
+.min-w-0 { min-width: 0; }
+.max-w-6xl { max-width: 72rem; }
+.max-h-\[calc\(100vh-20rem\)\] { max-height: calc(100vh - 20rem); }
+.overflow-auto { overflow: auto; }
+.overflow-hidden { overflow: hidden; }
+.truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.break-all { word-break: break-all; }
+
+.rounded-full { border-radius: 9999px; }
+.rounded-lg { border-radius: .5rem; }
+.rounded-xl { border-radius: .75rem; }
+.border { border-width: 1px; }
+.border-b { border-bottom-width: 1px; }
+.border-zinc-800 { border-color: #27272a; }
+
+.bg-zinc-950 { background-color: #09090b; }
+.bg-zinc-950\/70 { background-color: rgb(9 9 11 / .7); }
+.bg-zinc-900 { background-color: #18181b; }
+.bg-zinc-800 { background-color: #27272a; }
+.bg-zinc-600 { background-color: #52525b; }
+.bg-gray-400 { background-color: #9ca3af; }
+.bg-black\/60 { background-color: rgb(0 0 0 / .6); }
+.bg-amber-400 { background-color: #fbbf24; }
+.bg-emerald-400 { background-color: #34d399; }
+.bg-emerald-500 { background-color: #10b981; }
+.bg-emerald-500\/10 { background-color: rgb(16 185 129 / .1); }
+
+.p-4 { padding: 1rem; }
+.p-8 { padding: 2rem; }
+.px-2 { padding-left: .5rem; padding-right: .5rem; }
+.px-3 { padding-left: .75rem; padding-right: .75rem; }
+.px-4 { padding-left: 1rem; padding-right: 1rem; }
+.py-0\.5 { padding-top: .125rem; padding-bottom: .125rem; }
+.py-1 { padding-top: .25rem; padding-bottom: .25rem; }
+.py-1\.5 { padding-top: .375rem; padding-bottom: .375rem; }
+.py-2 { padding-top: .5rem; padding-bottom: .5rem; }
+.py-3 { padding-top: .75rem; padding-bottom: .75rem; }
+
+.text-center { text-align: center; }
+.font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.text-xs { font-size: .75rem; line-height: 1rem; }
+.text-sm { font-size: .875rem; line-height: 1.25rem; }
+.text-base { font-size: 1rem; line-height: 1.5rem; }
+.text-lg { font-size: 1.125rem; line-height: 1.75rem; }
+.font-medium { font-weight: 500; }
+.font-semibold { font-weight: 600; }
+.antialiased { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
+.text-zinc-100 { color: #f4f4f5; }
+.text-zinc-300 { color: #d4d4d8; }
+.text-zinc-400 { color: #a1a1aa; }
+.text-zinc-500 { color: #71717a; }
+.text-zinc-950 { color: #09090b; }
+.text-gray-400 { color: #9ca3af; }
+.text-red-400 { color: #f87171; }
+.text-amber-400 { color: #fbbf24; }
+.text-emerald-400 { color: #34d399; }
+.backdrop-blur { -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
+.animate-pulse { animation: pulse 2s cubic-bezier(.4, 0, .6, 1) infinite; }
+@keyframes pulse { 50% { opacity: .5; } }
+
+.hover\:bg-emerald-400:hover { background-color: #34d399; }
+.hover\:border-emerald-500:hover { border-color: #10b981; }
+.hover\:border-red-500:hover { border-color: #ef4444; }
+.hover\:text-emerald-400:hover { color: #34d399; }
+.hover\:text-red-400:hover { color: #f87171; }
+.focus\:border-emerald-500:focus { border-color: #10b981; }
+.focus\:outline-none:focus { outline: 2px solid transparent; outline-offset: 2px; }
+.focus-visible\:outline:focus-visible { outline-style: solid; }
+.focus-visible\:outline-2:focus-visible { outline-width: 2px; }
+.focus-visible\:outline-offset-2:focus-visible { outline-offset: 2px; }
+.focus-visible\:outline-emerald-400:focus-visible { outline-color: #34d399; }
+.focus-visible\:outline-red-400:focus-visible { outline-color: #f87171; }
+
+@media (min-width: 768px) { .md\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (min-width: 1024px) { .lg\:grid-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+"""
+
+
+def load_token(path):
+    """Return the access token, creating the file (mode 600) if it is missing."""
+    os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        with os.fdopen(fd, "w") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(secrets.token_urlsafe(24) + "\n")
+    with open(path) as f:
+        token = f.read().strip()
+    if not token:
+        raise SystemExit(f"{path} is empty; delete it and start again")
+    return token
+
+
+def tmux(*args):
+    # Only send_input() (send-keys) and kill_session() (kill-session) change anything.
+    return subprocess.run(
+        ["tmux", "-u", *args],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=5,
+    )
+
+
+def list_sessions():
+    """Return [(name, window_count, created)], newest first; empty if no tmux server is running."""
+    result = tmux(
+        "list-sessions",
+        "-F",
+        "#{session_name}|#{session_windows}|#{t:session_created}|#{session_created}",
+    )
+    if result.returncode != 0:
+        return []
+    rows = []
+    for line in result.stdout.split("\n"):
+        if line:
+            # Split from the right: a session name may itself contain "|".
+            name, windows, created, epoch = line.rsplit("|", 3)
+            rows.append((int(epoch), (name, windows, created)))
+    # Sort on the raw creation time (epoch seconds), not on the formatted date text.
+    rows.sort(key=lambda row: row[0], reverse=True)
+    return [session for _, session in rows]
+
+
+def history_text(name):
+    """Visible screen plus scrollback, for the live view."""
+    return tmux("capture-pane", "-p", "-S", f"-{SCROLLBACK_LINES}", "-t", f"={name}:")
+
+
+def claude_ttys():
+    """Return the ttys that have Claude Code in their foreground process group."""
+    result = subprocess.run(
+        ["ps", "-A", "-o", "tty=,stat=,comm="],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=5,
+    )
+    ttys = set()
+    for line in result.stdout.split("\n"):
+        fields = line.split(None, 2)
+        # "+" in the state marks the terminal's foreground process group.
+        if (
+            len(fields) == 3
+            and "+" in fields[1]
+            and CLAUDE_RE.fullmatch(os.path.basename(fields[2]))
+        ):
+            ttys.add(fields[0])
+    return ttys
+
+
+def foreground_commands():
+    """Return {session name: foreground command of its first pane}; "" if that pane has exited."""
+    result = tmux(
+        "list-panes",
+        "-a",
+        "-F",
+        "#{pane_dead}|#{pane_tty}|#{pane_current_command}|#{session_name}",
+    )
+    claude = claude_ttys()
+    commands = {}
+    for line in result.stdout.split("\n"):
+        if line:
+            # The name is last because it may itself contain "|".
+            dead, tty, command, name = line.split("|", 3)
+            if dead == "1":
+                # remain-on-exit keeps an exited pane; tmux still reports its last command,
+                # which would otherwise look like a running job.
+                command = ""
+            # A script that starts Claude shares its process group, so tmux reports the shell.
+            elif command in SHELLS and tty.removeprefix("/dev/") in claude:
+                command = "claude"
+            commands.setdefault(name, command)
+    return commands
+
+
+def pane_text(name):
+    # "=name:" means exactly this session (no prefix or window.pane matching).
+    return tmux("capture-pane", "-p", "-t", f"={name}:").stdout
+
+
+def is_busy(command, pane_text):
+    if not command or command in SHELLS:
+        return False
+    if not CLAUDE_RE.fullmatch(command):
+        return True
+    # Claude Code stays in the foreground while waiting, so look at its screen.
+    # Blank rows do not count toward the 15 lines.
+    lines = [line for line in pane_text.split("\n") if line.strip()]
+    return "esc to interrupt" in "\n".join(lines[-15:])
+
+
+def page(title, body, css_url, nav="", live=False):
+    """Wrap trusted markup in the shared layout; only the title is escaped here.
+
+    css_url must already be HTML-escaped.
+    """
+    return (
+        '<!doctype html><html lang="en" class="dark"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<meta name="color-scheme" content="dark">'
+        f"<title>{html.escape(title)}</title>"
+        f'<link rel="stylesheet" href="{css_url}"></head>'
+        '<body class="min-h-screen bg-zinc-950 text-zinc-100 antialiased">'
+        '<header class="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-950/70 backdrop-blur">'
+        f'<div class="mx-auto flex max-w-6xl items-center gap-3 px-4 py-3">{nav}'
+        '<h1 class="min-w-0 flex-1 truncate font-mono text-lg font-semibold text-emerald-400">'
+        f"{html.escape(title)}</h1>"
+        # The status pill exists only on pages that open a stream.
+        + (STATUS_PILL if live else "")
+        + f'</div></header><main class="mx-auto max-w-6xl p-4">{body}</main></body></html>'
+    )
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 30  # drop idle connections
+    token = ""  # set in main()
+
+    def log_message(self, format, *args):
+        # The request line carries the token, so nothing about requests is logged.
+        pass
+
+    def parse_request(self):
+        # Authorize here so that every method and path is covered.
+        if not super().parse_request():
+            return False
+        url = urlsplit(self.path)
+        self.route = url.path
+        self.query = parse_qs(url.query)
+        key = self.query.get("key", [""])[0]
+        if not hmac.compare_digest(key.encode(), self.token.encode()):
+            self.send_error(403)
+            return False
+        if self.route == "/send" and self.command != "POST":
+            self.send_response(405)
+            self.send_header("Allow", "POST")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return False
+        return True
+
+    def do_GET(self):
+        try:
+            if self.route == "/":
+                self.show_list()
+            elif self.route == "/session":
+                self.show_session()
+            elif self.route == "/style.css":
+                self.send_content(STYLE_CSS, "text/css")
+            elif self.route == "/stream":
+                self.show_stream()
+            elif self.route == "/list-stream":
+                self.show_list_stream()
+            else:
+                self.send_error(404)
+        except (OSError, subprocess.TimeoutExpired):
+            self.send_error(500, "Could not complete the request")
+
+    def do_POST(self):
+        # The key was already checked in parse_request.
+        try:
+            if self.route == "/kill":
+                self.kill_session()
+            elif self.route == "/send":
+                self.send_input()
+            else:
+                self.send_error(404)
+        except (OSError, subprocess.TimeoutExpired):
+            self.send_error(500, "Could not complete the request")
+
+    def read_body(self, limit):
+        """Return the request body, or None after sending the error response."""
+        length = self.headers.get("Content-Length")
+        if length is None:
+            self.send_error(411)
+        elif not re.fullmatch(r"[0-9]+", length):
+            self.send_error(400, "Invalid Content-Length")
+        elif int(length) > limit:
+            self.send_error(413)
+        else:
+            return self.rfile.read(int(length))
+        return None
+
+    def send_input(self):
+        """Type literal text and/or press one allowed key in a session's active pane."""
+        body = self.read_body(MAX_SEND_BODY)
+        if body is None:
+            return
+        name = self.query.get("name", [""])[0]
+        if not NAME_RE.fullmatch(name):
+            self.send_error(400, "Invalid session name")
+            return
+        form = parse_qs(body.decode("utf-8", "replace"))
+        text, key = form.get("text", [""])[0], form.get("key", [""])[0]
+        if len(text) > MAX_TEXT:
+            self.send_error(413)
+            return
+        if not (text or key) or (key and key not in KEYS) or "\0" in text:
+            self.send_error(400, "Invalid text or key")
+            return
+        if name == DASHBOARD_SESSION:
+            self.send_error(403, "The dashboard session cannot be controlled")
+            return
+        if name not in (s[0] for s in list_sessions()):
+            self.send_error(404, "No such session")
+            return
+        target = f"={name}:"  # exactly this session; send-keys rejects "=name" without the colon
+        commands = []
+        if text:
+            # Even without a shell, tmux reads a trailing ";" as a command separator; "\;" is literal.
+            literal = text[:-1] + "\\;" if text.endswith(";") else text
+            commands.append(("send-keys", "-t", target, "-l", "--", literal))
+        if key:
+            commands.append(("send-keys", "-t", target, "--", key))
+        for command in commands:
+            if tmux(*command).returncode != 0:
+                self.send_error(500, "Could not send to the session")
+                return
+        self.send_response(204)
+        self.end_headers()
+
+    def kill_session(self):
+        body = self.read_body(1024)
+        if body is None:
+            return
+        form = parse_qs(body.decode("utf-8", "replace"))
+        name = form.get("name", [""])[0]
+        if not NAME_RE.fullmatch(name) or name not in (s[0] for s in list_sessions()):
+            self.send_error(404, "No such session")
+            return
+        if name == DASHBOARD_SESSION:
+            self.send_error(403, "The dashboard session cannot be deleted")
+            return
+        result = tmux("kill-session", "-t", f"={name}")
+        if result.returncode != 0:
+            self.send_error(500, "Could not delete the session", result.stderr.strip())
+            return
+        self.send_response(303)
+        self.send_header("Location", "/?" + urlencode({"key": self.token}))
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def link(self, path, **params):
+        params["key"] = self.token
+        return html.escape(f"{path}?{urlencode(params)}")
+
+    def delete_control(self, name, busy):
+        if name == DASHBOARD_SESSION:
+            return '<span class="text-sm text-zinc-500">dashboard</span>'
+        message = f"Delete session {name}?"
+        if busy:
+            message += " The work in progress will stop."
+        # The message is read from a data attribute, so a name is never parsed as JavaScript.
+        return (
+            f'<form method="post" action="{self.link("/kill")}" data-confirm="{html.escape(message)}">'
+            f'<input type="hidden" name="name" value="{html.escape(name)}">'
+            f'<button type="submit" aria-label="Delete {html.escape(name)}" '
+            'class="rounded-lg border border-zinc-800 px-4 py-1.5 text-sm text-zinc-300 '
+            'hover:border-red-500 hover:text-red-400 focus-visible:outline focus-visible:outline-2 '
+            'focus-visible:outline-offset-2 focus-visible:outline-red-400">Delete</button></form>'
+        )
+
+    def session_card(self, name, windows, created, busy):
+        return (
+            '<li class="flex min-w-0 flex-col gap-3 rounded-xl border border-zinc-800 bg-zinc-900 p-4">'
+            '<div class="flex items-start justify-between gap-2">'
+            f'<h2 class="min-w-0 break-all font-mono font-semibold">{html.escape(name)}</h2>'
+            '<div class="flex shrink-0 items-center gap-2">'
+            f"{RUNNING_TAG if busy else IDLE_TAG}"
+            '<span class="shrink-0 rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs text-emerald-400">'
+            f'{html.escape(windows)} {"window" if windows == "1" else "windows"}</span></div></div>'
+            f'<p class="text-sm text-zinc-400">Created {html.escape(created)}</p>'
+            '<div class="flex items-center justify-between gap-2">'
+            f'<a href="{self.link("/session", name=name)}" aria-label="Open {html.escape(name)}" '
+            'class="rounded-lg bg-emerald-500 px-4 py-1.5 text-sm font-medium text-zinc-950 '
+            'hover:bg-emerald-400 focus-visible:outline focus-visible:outline-2 '
+            'focus-visible:outline-offset-2 focus-visible:outline-emerald-400">Open</a>'
+            f"{self.delete_control(name, busy)}</div></li>"
+        )
+
+    def render_cards(self):
+        """The session list markup, used by both / and /list-stream."""
+        commands = foreground_commands()
+        cards = ""
+        for name, windows, created in list_sessions():
+            command = commands.get(name, "")
+            # Only Claude needs its screen read.
+            screen = pane_text(name) if CLAUDE_RE.fullmatch(command) else ""
+            cards += self.session_card(name, windows, created, is_busy(command, screen))
+        if cards:
+            return f'<ul class="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">{cards}</ul>'
+        return (
+            '<div class="rounded-xl border border-zinc-800 bg-zinc-900 p-8 text-center text-zinc-400">'
+            "No tmux sessions.</div>"
+        )
+
+    def show_list(self):
+        stream_url = "/list-stream?" + urlencode({"key": self.token})
+        body = (
+            f'<div id="session-list">{self.render_cards()}</div>'
+            f"<script>var streamUrl = {json.dumps(stream_url)};{LIST_JS}</script>"
+        )
+        self.send_content(page("tmux sessions", body, self.link("/style.css"), live=True))
+
+    def show_session(self):
+        name = self.query.get("name", [""])[0]
+        if not NAME_RE.fullmatch(name):
+            self.send_error(400, "Invalid session name")
+            return
+        if name not in (session[0] for session in list_sessions()):
+            self.send_error(404, "No such session")
+            return
+        # The page opens a live stream; text is set with textContent, so it is never parsed as HTML.
+        stream_url = "/stream?" + urlencode({"name": name, "key": self.token})
+        controls, script = "", f"var streamUrl = {json.dumps(stream_url)};{STREAM_JS}"
+        if name != DASHBOARD_SESSION:  # /send refuses it, so offer no controls
+            send_url = "/send?" + urlencode({"name": name, "key": self.token})
+            controls = CONTROLS
+            script += f"var sendUrl = {json.dumps(send_url)};{SEND_JS}"
+        back = (
+            f'<a href="{self.link("/")}" class="shrink-0 rounded-lg border border-zinc-800 px-3 py-1 '
+            'text-sm text-zinc-300 hover:border-emerald-500 hover:text-emerald-400">Back</a>'
+        )
+        body = (
+            '<div class="overflow-hidden rounded-xl border border-zinc-800 bg-black/60">'
+            '<pre id="out" tabindex="0" aria-label="Pane output" '
+            'class="max-h-[calc(100vh-20rem)] overflow-auto p-4 font-mono text-sm"></pre></div>'
+            f"{controls}<script>{script}</script>"
+        )
+        self.send_content(page(name, body, self.link("/style.css"), nav=back, live=True))
+
+    def show_stream(self):
+        """Server-Sent Events: push the pane text whenever it changes (about twice a second)."""
+        name = self.query.get("name", [""])[0]
+        if not NAME_RE.fullmatch(name) or name not in (s[0] for s in list_sessions()):
+            self.send_error(404, "No such session")
+            return
+        self.send_stream_headers()
+        last = None
+        idle = 0
+        try:
+            while True:
+                # "=name:" means exactly this session (no prefix or window.pane matching).
+                result = history_text(name)
+                if result.returncode != 0:
+                    self.wfile.write(b"event: end\ndata: gone\n\n")
+                    self.wfile.flush()
+                    return
+                text = ANSI_RE.sub("", result.stdout)
+                if text != last:
+                    self.wfile.write(f"data: {json.dumps(text)}\n\n".encode("utf-8"))
+                    last = text
+                    idle = 0
+                else:
+                    idle += 1
+                    if idle >= 20:  # heartbeat about every 10 s; also detects a closed browser tab
+                        self.wfile.write(b": ping\n\n")
+                        idle = 0
+                self.wfile.flush()
+                time.sleep(0.5)
+        except OSError:
+            # Browser closed the connection or a timeout hit; stop polling tmux.
+            self.close_connection = True
+
+    def show_list_stream(self):
+        """Server-Sent Events: push the card list whenever it changes (checked every 2 s)."""
+        self.send_stream_headers()
+        last = None
+        idle = 0
+        try:
+            while True:
+                cards = self.render_cards()
+                if cards != last:
+                    self.wfile.write(f"data: {json.dumps(cards)}\n\n".encode("utf-8"))
+                    last = cards
+                    idle = 0
+                else:
+                    idle += 1
+                    if idle >= 5:  # heartbeat about every 10 s
+                        self.wfile.write(b": ping\n\n")
+                        idle = 0
+                self.wfile.flush()
+                time.sleep(2)
+        except (OSError, subprocess.TimeoutExpired):
+            # Client gone, or tmux hung; close and let EventSource reconnect.
+            self.close_connection = True
+
+    def send_stream_headers(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+    def send_content(self, text, content_type="text/html"):
+        data = text.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def parse_args(argv=None):
+    """Command line flags; each falls back to an environment variable, then a default."""
+    parser = argparse.ArgumentParser(prog="tmux-web", description=__doc__)
+    parser.add_argument(
+        "--host",
+        default=os.environ.get("HOST") or DEFAULT_HOST,
+        help=f"address to bind (env HOST, default {DEFAULT_HOST})",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=os.environ.get("PORT") or DEFAULT_PORT,
+        help=f"port to bind, 0 for any free one (env PORT, default {DEFAULT_PORT})",
+    )
+    parser.add_argument(
+        "--token-file",
+        default=os.environ.get("TOKEN_FILE") or DEFAULT_TOKEN_FILE,
+        help=f"access token file, created if missing (env TOKEN_FILE, default {DEFAULT_TOKEN_FILE})",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    token_file = os.path.expanduser(args.token_file)
+    Handler.token = load_token(token_file)
+    with ThreadingHTTPServer((args.host, args.port), Handler) as server:
+        port = server.server_address[1]  # the real one when --port is 0
+        print(f"Listening on http://{args.host}:{port}/ (key is in {token_file})", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
