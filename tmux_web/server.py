@@ -1,6 +1,7 @@
 """Web view of the local tmux sessions; can type into one or delete it. Standard library only."""
 
 import argparse
+import functools
 import hmac
 import html
 import json
@@ -85,6 +86,16 @@ src.onmessage = function (e) {
   var next = document.createElement('div');
   next.innerHTML = JSON.parse(e.data);
   if (next.innerHTML !== list.innerHTML) { list.innerHTML = next.innerHTML; }
+};
+"""
+# Session page: keep the side menu live. Expects listUrl; the list stream also marks the current card.
+SIDEBAR_JS = """
+var sideList = document.getElementById('session-list');
+var sideSrc = new EventSource(listUrl);
+sideSrc.onmessage = function (e) {
+  var next = document.createElement('div');
+  next.innerHTML = JSON.parse(e.data);
+  if (next.innerHTML !== sideList.innerHTML) { sideList.innerHTML = next.innerHTML; }
 };
 """
 # Delete confirmation for the cards in the side menu, on every page.
@@ -559,6 +570,13 @@ def page(title, body, css_url, nav="", live=False, sidebar="", title_html=None, 
     )
 
 
+@functools.lru_cache(maxsize=8)
+def read_file(path):
+    """Static files never change while the server runs, so read each once."""
+    with open(path, "rb") as f:
+        return f.read()
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 30  # drop idle connections
     token = ""  # set in main()
@@ -708,8 +726,9 @@ class Handler(BaseHTTPRequestHandler):
         sessions = list_sessions()
         return render_session_cards(sessions, current, self.token, self.busy_names(sessions))
 
-    def sidebar(self, current=None, always=False):
-        sessions = list_sessions()
+    def sidebar(self, current=None, always=False, sessions=None):
+        if sessions is None:
+            sessions = list_sessions()
         return render_sidebar(sessions, current, self.token, self.busy_names(sessions), always)
 
     def logo(self):
@@ -727,14 +746,17 @@ class Handler(BaseHTTPRequestHandler):
         if not NAME_RE.fullmatch(name):
             self.send_error(400, "Invalid session name")
             return
-        if not session_exists(name):
+        sessions = list_sessions()
+        if name not in (s[0] for s in sessions):
             self.send_error(404, "No such session")
             return
         if name != DASHBOARD_SESSION:
             history.watch(name, tmux)
         # The page opens a live stream; text is set with textContent, so it is never parsed as HTML.
         stream_url = "/stream?" + urlencode({"name": name, "key": self.token})
+        list_url = "/list-stream?" + urlencode({"current": name, "key": self.token})
         controls, script = "", f"var streamUrl = {json.dumps(stream_url)};{STREAM_JS}"
+        script += f"var listUrl = {json.dumps(list_url)};{SIDEBAR_JS}"
         if name != DASHBOARD_SESSION:  # /send refuses it, so offer no controls
             send_url = "/send?" + urlencode({"name": name, "key": self.token})
             controls = CONTROLS
@@ -754,7 +776,7 @@ class Handler(BaseHTTPRequestHandler):
             f"{controls}<script>{script}</script>"
         )
         self.send_content(page(name, body, self.link("/style.css"), live=True,
-                               sidebar=self.sidebar(name), title_html=self.logo(), wide=True))
+                               sidebar=self.sidebar(name, sessions=sessions), title_html=self.logo(), wide=True))
 
     def show_stream(self):
         """Server-Sent Events: push the pane text whenever it changes (about twice a second)."""
@@ -765,52 +787,47 @@ class Handler(BaseHTTPRequestHandler):
         if name != DASHBOARD_SESSION:
             history.watch(name, tmux)
         self.send_stream_headers()
+
+        def produce():
+            # "=name:" means exactly this session (no prefix or window.pane matching).
+            result = history_text(name)
+            if result.returncode != 0:
+                return None
+            # Drop the blank rows below the last line, or the view opens on empty space.
+            return with_history(name, ANSI_RE.sub("", result.stdout)).rstrip()
+
+        self.stream_events(produce, interval=0.5, ping_after=20)
+
+    def show_list_stream(self):
+        """Server-Sent Events: push the card list whenever it changes (checked every 2 s)."""
+        current = self.query.get("current", [""])[0]
+        if not NAME_RE.fullmatch(current):
+            current = None
+        self.send_stream_headers()
+        self.stream_events(lambda: self.render_cards(current), interval=2, ping_after=5)
+
+    def stream_events(self, produce, interval, ping_after):
+        """Push produce()'s text whenever it changes; ping when idle. produce() returning None ends the stream."""
         last = None
         idle = 0
         try:
             while True:
-                # "=name:" means exactly this session (no prefix or window.pane matching).
-                result = history_text(name)
-                if result.returncode != 0:
+                text = produce()
+                if text is None:
                     self.wfile.write(b"event: end\ndata: gone\n\n")
                     self.wfile.flush()
                     return
-                # Drop the blank rows below the last line, or the view opens on empty space.
-                text = with_history(name, ANSI_RE.sub("", result.stdout)).rstrip()
                 if text != last:
                     self.wfile.write(f"data: {json.dumps(text)}\n\n".encode("utf-8"))
                     last = text
                     idle = 0
                 else:
                     idle += 1
-                    if idle >= 20:  # heartbeat about every 10 s; also detects a closed browser tab
+                    if idle >= ping_after:  # heartbeat; also detects a closed browser tab
                         self.wfile.write(b": ping\n\n")
                         idle = 0
                 self.wfile.flush()
-                time.sleep(0.5)
-        except OSError:
-            # Browser closed the connection or a timeout hit; stop polling tmux.
-            self.close_connection = True
-
-    def show_list_stream(self):
-        """Server-Sent Events: push the card list whenever it changes (checked every 2 s)."""
-        self.send_stream_headers()
-        last = None
-        idle = 0
-        try:
-            while True:
-                cards = self.render_cards()
-                if cards != last:
-                    self.wfile.write(f"data: {json.dumps(cards)}\n\n".encode("utf-8"))
-                    last = cards
-                    idle = 0
-                else:
-                    idle += 1
-                    if idle >= 5:  # heartbeat about every 10 s
-                        self.wfile.write(b": ping\n\n")
-                        idle = 0
-                self.wfile.flush()
-                time.sleep(2)
+                time.sleep(interval)
         except (OSError, subprocess.TimeoutExpired):
             # Client gone, or tmux hung; close and let EventSource reconnect.
             self.close_connection = True
@@ -823,8 +840,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def send_file(self, path, content_type):
-        with open(path, "rb") as f:
-            data = f.read()
+        data = read_file(path)
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))

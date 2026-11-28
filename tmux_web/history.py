@@ -20,18 +20,13 @@ MAX_READ = 1024 * 1024  # at most this much of an old log is replayed in one upd
 CHUNK = 256 * 1024
 MAX_PENDING = 1024  # longest unfinished escape sequence kept between reads
 
-# A complete escape sequence: CSI, OSC (ended by BEL or ST), or a two-byte escape.
-ESC_COMPLETE = re.compile(
-    r"\x1b\[[0-?]*[ -/]*[@-~]"
-    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
-    r"|\x1b[ -/]*[0-Z\\^_`a-z{|}~]"
-)
+# Escape sequences: CSI, OSC (ended by BEL or ST), or a two-byte escape.
+_CSI = r"\x1b\[(?P<params>[0-?]*)[ -/]*(?P<final>[@-~])"
+_OSC = r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+_ESC2 = r"\x1b[ -/]*[0-Z\\^_`a-z{|}~]"
+ESC_COMPLETE = re.compile("|".join((_CSI, _OSC, _ESC2)))
 TOKEN = re.compile(
-    r"\x1b\[(?P<params>[0-?]*)[ -/]*(?P<final>[@-~])"
-    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
-    r"|\x1b[ -/]*[0-Z\\^_`a-z{|}~]"
-    r"|(?P<ctl>[\x00-\x1f\x7f])"
-    r"|(?P<text>[^\x00-\x1f\x7f\x1b]+)"
+    "|".join((_CSI, _OSC, _ESC2, r"(?P<ctl>[\x00-\x1f\x7f])", r"(?P<text>[^\x00-\x1f\x7f\x1b]+)"))
 )
 
 
