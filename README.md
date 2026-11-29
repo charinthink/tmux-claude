@@ -105,6 +105,15 @@ ssh -L 8088:127.0.0.1:8088 user@your-machine
 - The send box does not filter control characters from the text.
 - Request logging is off so the token is not written to a log.
 
+## Manager mode
+
+A manager server can list the sessions of other tmux-web servers (workers) at `/workers`.
+Add a worker with its IP address, port, and that worker's token. Only IP addresses are
+accepted, not hostnames. Worker keys are stored in `workers.json` with mode 600. The file
+path comes from the `WORKERS_FILE` environment variable or the `--workers-file` option. The
+manager can only view worker sessions. It cannot send text or kill sessions on a worker.
+Worker traffic is plain HTTP, so use manager mode only on trusted networks.
+
 ## Tests
 
 ```sh

@@ -4,6 +4,7 @@ import argparse
 import functools
 import hmac
 import html
+import http.client
 import json
 import os
 import re
@@ -13,7 +14,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
-from tmux_web import history
+from tmux_web import history, workers
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = "8088"
@@ -582,6 +583,7 @@ def read_file(path):
 class Handler(BaseHTTPRequestHandler):
     timeout = 30  # drop idle connections
     token = ""  # set in main()
+    registry = None  # workers.Registry, set in main()
 
     def log_message(self, format, *args):
         # The request line carries the token, so nothing about requests is logged.
@@ -620,6 +622,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.show_stream()
             elif self.route == "/list-stream":
                 self.show_list_stream()
+            elif self.route == "/workers":
+                self.show_workers()
+            elif self.route == "/worker":
+                self.show_worker()
+            elif self.route == "/worker/session":
+                self.show_worker_session()
+            elif self.route == "/worker/stream":
+                self.show_worker_stream()
             else:
                 self.send_error(404)
         except (OSError, subprocess.TimeoutExpired):
@@ -632,6 +642,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.kill_session()
             elif self.route == "/send":
                 self.send_input()
+            elif self.route == "/workers/add":
+                self.add_worker()
+            elif self.route == "/workers/remove":
+                self.remove_worker()
             else:
                 self.send_error(404)
         except (OSError, subprocess.TimeoutExpired):
@@ -740,8 +754,168 @@ class Handler(BaseHTTPRequestHandler):
     def show_list(self):
         stream_url = "/list-stream?" + urlencode({"key": self.token})
         body = f"<script>var streamUrl = {json.dumps(stream_url)};{LIST_JS}</script>"
-        self.send_content(page("tmux sessions", body, self.link("/style.css"), live=True,
+        workers_link = (
+            f'<a href="{self.link("/workers")}" class="shrink-0 rounded-lg border border-zinc-800 '
+            'px-3 py-1 text-sm text-zinc-300 hover:border-emerald-500 hover:text-emerald-400">Workers</a>'
+        )
+        self.send_content(page("tmux sessions", body, self.link("/style.css"), nav=workers_link, live=True,
                                sidebar=self.sidebar(None, always=True), title_html=self.logo()))
+
+    def show_workers(self):
+        """Manager page: add a worker by IP, port and key, or remove one. Keys are never shown."""
+        rows = "".join(
+            '<li class="flex items-center gap-3 rounded-xl border border-zinc-800 bg-zinc-900 px-4 py-3">'
+            f'<a href="{self.link("/worker", id=w["id"])}" '
+            'class="min-w-0 flex-1 truncate font-mono text-emerald-400 hover:underline">'
+            f'{html.escape(w["host"])}:{w["port"]}</a>'
+            f'<form method="post" action="{self.link("/workers/remove")}">'
+            f'<input type="hidden" name="id" value="{w["id"]}">'
+            '<button class="rounded-lg border border-zinc-800 px-3 py-1 text-sm text-zinc-300 '
+            'hover:border-red-500 hover:text-red-400">Remove</button></form></li>'
+            for w in self.registry.list()
+        )
+        field = "rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-sm"
+        form = (
+            f'<form method="post" action="{self.link("/workers/add")}" '
+            'class="mb-6 grid gap-3 rounded-xl border border-zinc-800 bg-zinc-900 p-4 sm:grid-cols-4">'
+            f'<input name="host" required placeholder="IP address" class="{field}">'
+            f'<input name="port" required inputmode="numeric" placeholder="Port" class="{field}">'
+            f'<input name="key" type="password" required autocomplete="off" placeholder="Worker key" class="{field}">'
+            '<button class="rounded-lg bg-emerald-500 px-3 py-2 text-sm font-semibold text-zinc-950 '
+            'hover:bg-emerald-400">Add worker</button></form>'
+        )
+        back = (
+            f'<a href="{self.link("/")}" class="inline-block rounded-lg border border-zinc-800 px-3 py-1 '
+            'text-sm text-zinc-300 hover:border-emerald-500 hover:text-emerald-400">Back</a>'
+        )
+        empty = '<li class="text-sm text-zinc-400">No workers yet.</li>'
+        body = f'<div class="mb-4">{back}</div>{form}<ul class="space-y-2">{rows or empty}</ul>'
+        self.send_content(page("Workers", body, self.link("/style.css")))
+
+    def add_worker(self):
+        body = self.read_body(2048)
+        if body is None:
+            return
+        form = parse_qs(body.decode("utf-8", "replace"))
+        try:
+            worker = workers.parse_worker(
+                form.get("host", [""])[0], form.get("port", [""])[0], form.get("key", [""])[0]
+            )
+        except ValueError:
+            # The message names the rule, never the submitted values (the key is secret).
+            self.send_error(400, "Invalid worker")
+            return
+        self.registry.add(worker)
+        self.redirect_to_workers()
+
+    def remove_worker(self):
+        body = self.read_body(1024)
+        if body is None:
+            return
+        wid = parse_qs(body.decode("utf-8", "replace")).get("id", [""])[0]
+        if not self.registry.remove(wid):
+            self.send_error(404, "No such worker")
+            return
+        self.redirect_to_workers()
+
+    def redirect_to_workers(self):
+        self.send_response(303)
+        self.send_header("Location", self.link("/workers"))
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def worker_from_query(self):
+        """The registered worker named by ?id=, or None after sending 404."""
+        wid = self.query.get("id", [""])[0]
+        worker = next((w for w in self.registry.list() if w["id"] == wid), None)
+        if worker is None:
+            self.send_error(404, "No such worker")
+        return worker
+
+    def worker_session_from_query(self):
+        """(worker, name) from ?id= and ?name=, or None after sending the error."""
+        name = self.query.get("name", [""])[0]
+        if not NAME_RE.fullmatch(name):
+            self.send_error(400, "Invalid session name")
+            return None
+        worker = self.worker_from_query()
+        return None if worker is None else (worker, name)
+
+    def show_worker(self):
+        """A worker's session names; each opens a live view through this manager."""
+        worker = self.worker_from_query()
+        if worker is None:
+            return
+        try:
+            names = workers.list_sessions(worker)
+        except OSError:
+            self.send_error(502, "Worker unreachable")
+            return
+        items = "".join(
+            '<li><a href="' + self.link("/worker/session", id=worker["id"], name=name) + '" '
+            'class="block truncate rounded-xl border border-zinc-800 bg-zinc-900 px-4 py-3 '
+            'font-mono text-emerald-400 hover:border-emerald-500">' + html.escape(name) + "</a></li>"
+            for name in names
+        )
+        back = (
+            f'<a href="{self.link("/workers")}" class="inline-block rounded-lg border border-zinc-800 '
+            'px-3 py-1 text-sm text-zinc-300 hover:border-emerald-500 hover:text-emerald-400">Workers</a>'
+        )
+        empty = '<li class="text-sm text-zinc-400">No sessions on this worker.</li>'
+        address = f'{html.escape(worker["host"])}:{worker["port"]}'
+        body = (
+            f'<div class="mb-4">{back}</div>'
+            f'<h2 class="mb-4 font-mono text-lg font-semibold text-emerald-400">{address}</h2>'
+            f'<ul class="space-y-2">{items or empty}</ul>'
+        )
+        self.send_content(page(f"Worker {address}", body, self.link("/style.css")))
+
+    def show_worker_session(self):
+        """Live view of one session on a worker; the page streams from this manager."""
+        parsed = self.worker_session_from_query()
+        if parsed is None:
+            return
+        worker, name = parsed
+        stream_url = "/worker/stream?" + urlencode({"id": worker["id"], "name": name, "key": self.token})
+        back = (
+            f'<a href="{self.link("/worker", id=worker["id"])}" class="shrink-0 rounded-lg border '
+            'border-zinc-800 px-3 py-1 text-sm text-zinc-300 hover:border-emerald-500 hover:text-emerald-400">'
+            "Back</a>"
+        )
+        body = (
+            f'<div class="mb-3 flex items-center gap-3">{back}'
+            '<h2 class="min-w-0 truncate font-mono text-lg font-semibold text-emerald-400">'
+            f"{html.escape(name)}</h2></div>"
+            '<div class="overflow-hidden rounded-xl border border-zinc-800 bg-black/60">'
+            '<pre id="out" class="log-box overflow-auto p-4 font-mono text-sm"></pre></div>'
+            f"<script>var streamUrl = {json.dumps(stream_url)};{STREAM_JS}</script>"
+        )
+        self.send_content(page(name, body, self.link("/style.css"), live=True, wide=True))
+
+    def show_worker_stream(self):
+        """Relay a worker's SSE stream line by line. Only registered workers are contacted."""
+        parsed = self.worker_session_from_query()
+        if parsed is None:
+            return
+        worker, name = parsed
+        try:
+            conn, resp = workers.open_stream(worker, name)
+        except OSError:
+            self.send_error(502, "Worker unreachable")
+            return
+        try:
+            self.send_stream_headers()
+            while True:
+                line = resp.readline()
+                if not line:
+                    break
+                self.wfile.write(line)
+                self.wfile.flush()
+        except (OSError, http.client.HTTPException):
+            # Browser gone, or the worker stopped mid-stream; EventSource reconnects.
+            self.close_connection = True
+        finally:
+            conn.close()
 
     def show_session(self):
         name = self.query.get("name", [""])[0]
@@ -880,6 +1054,11 @@ def parse_args(argv=None):
         default=os.environ.get("TOKEN_FILE") or DEFAULT_TOKEN_FILE,
         help=f"access token file, created if missing (env TOKEN_FILE, default {DEFAULT_TOKEN_FILE})",
     )
+    parser.add_argument(
+        "--workers-file",
+        default=os.environ.get("WORKERS_FILE") or "",
+        help="worker list file (env WORKERS_FILE, default workers.json next to the token file)",
+    )
     return parser.parse_args(argv)
 
 
@@ -887,6 +1066,11 @@ def main(argv=None):
     args = parse_args(argv)
     token_file = os.path.expanduser(args.token_file)
     Handler.token = load_token(token_file)
+    if args.workers_file:
+        workers_file = os.path.expanduser(args.workers_file)
+    else:
+        workers_file = os.path.join(os.path.dirname(token_file), "workers.json")
+    Handler.registry = workers.Registry(workers_file)
     with ThreadingHTTPServer((args.host, args.port), Handler) as server:
         port = server.server_address[1]  # the real one when --port is 0
         print(f"Listening on http://{args.host}:{port}/ (key is in {token_file})", flush=True)
