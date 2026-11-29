@@ -42,6 +42,7 @@ These are documented and accepted:
 - The server speaks plain HTTP. It binds to `127.0.0.1` by default and is not
   meant to be exposed to the internet.
 - The send box does not filter control characters.
+- Manager mode stores worker tokens in `workers.json` (mode 600) and reaches workers over plain HTTP, so use it only on trusted networks, with IP addresses only.
 
 ## For users
 
