@@ -10,7 +10,7 @@ Python standard library only; the pages load nothing from other sites.
 - tmux, on your `PATH`
 - `ps` (present on macOS and most Linux systems)
 
-Tested on macOS only.
+Tested on macOS and Linux.
 
 ## Install
 
@@ -26,6 +26,18 @@ pip downloads `setuptools` to build the package, so installing needs network acc
 The program itself has no dependencies.
 
 You can also run it without installing, from this directory: `python3 -m tmux_web`.
+
+## Install script and Docker (Linux)
+
+`./install.sh` installs system packages (apt, dnf, yum, apk, pacman or zypper; uses sudo) and the Python venv. `./install.sh run -- --port 8088` starts the server.
+
+```sh
+docker build -t tmux-web .
+docker run --rm -p 127.0.0.1:8088:8088 -v tmux-web-data:/data tmux-web
+docker run --rm -v tmux-web-data:/data tmux-web cat /data/token  # created on first server start
+```
+
+Caveat: inside the container tmux sees only the container's own sessions. To view host sessions, use `install.sh`.
 
 ## Run
 
