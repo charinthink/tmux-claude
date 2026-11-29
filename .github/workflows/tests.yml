@@ -1,8 +1,9 @@
 name: tests
 
 on:
+  # Every branch push and every pull request runs these tests.
   push:
-    branches: [main]
+    branches: ["**"]
   pull_request:
 
 permissions:
